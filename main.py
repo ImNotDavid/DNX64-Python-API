@@ -1,6 +1,5 @@
-from examples.usb_streamer import run_usb
-from examples.wifi_streamer import run_wifi
+from examples.dial_in_preview import main
 
 if __name__ == "__main__":
-    run_usb()
+    main()
     # run_wifi()
