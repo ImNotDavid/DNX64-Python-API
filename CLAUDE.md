@@ -40,14 +40,25 @@ ruff format .
 - Each public method wraps exactly one DLL call. Methods that return multiple values via pointer args (e.g. `GetLensPosLimits`, `GetVideoProcAmpValueRange`) allocate `ctypes.c_long()` locals, pass them by reference, then return `.value` attributes.
 - `SetEventCallback` is special: it stores a `ctypes.CFUNCTYPE` wrapper to prevent the callback from being garbage-collected.
 
-**`examples/`** — standalone scripts that import `DNX64` dynamically via `importlib`. `calibration.py` is the most complete example:
+**`examples/dino_helpers.py`** — shared helper module imported by all example scripts:
+- `init_microscope(dll_path, device_index)` — loads DLL, calls `Init()`, sets device index
+- `init_camera(cam_index, width, height, fps)` → `cv2.VideoCapture` (DirectShow/MJPEG)
+- `CameraReader` — background thread that keeps `latest()` frame hot without blocking the display loop
+- `display_size(camera_width, camera_height)` → `(w, h)` fitting the physical screen (DPI-aware)
+- `um_per_pixel(fov_um, native_sensor_width, capture_width, display_width)` → µm/display-px
+- `draw_scale_bar`, `draw_measurement`, `overlay_text`, `format_um`, `clamp`
 
-- Background `CameraReader` thread (OpenCV `VideoCapture` via DirectShow/MJPEG) keeps the UI responsive at 2560×1920.
+**`examples/calibration.py`** — interactive dial-in tool that imports from `dino_helpers`:
 - OpenCV trackbar controls for exposure, LED level, and magnification.
-- `FOVx()` drives a live scale bar; `NATIVE_SENSOR_WIDTH` (= capture width, 2560) converts the returned µm value to µm/pixel.
-- Two-point click measurement: left-click two points on the preview to draw a line and display the physical distance.
-- Scroll wheel or `+`/`-` keys fine-tune the magnification slider ±1× to correct for zoom-ring marking inaccuracy.
-- Display size is computed from physical screen dimensions via `SetProcessDpiAwareness(2)` + `GetSystemMetrics`; `WINDOW_AUTOSIZE` ensures mouse coordinates map 1-to-1 onto displayed image pixels with no coordinate conversion.
+- Two-point click measurement and scroll-wheel magnification fine-tuning.
+- Display size computed via `SetProcessDpiAwareness(2)` + `GetSystemMetrics`; `WINDOW_AUTOSIZE` ensures mouse coordinates map 1-to-1 onto displayed pixels with no coordinate conversion.
+
+**`examples/measure_line_spacing.py`** — automatic parallel-line detector:
+- Dominant line angle found via Sobel gradient histogram (weighted by magnitude); no Hough needed.
+- Frame rotated so lines are horizontal; per-row mean gives a 1-D intensity profile across the lines.
+- Profile thresholded → contiguous bright ("line") and dark ("gap") segments; boundary-touching features discarded.
+- Trackbars for `Threshold`, `Min Width`, and `Magnify x`; `d` key freezes/unfreezes detection.
+- Algorithm documented in `line_spacing_method.md`.
 
 ## Key Gotchas
 
