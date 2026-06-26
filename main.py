@@ -1,4 +1,4 @@
-from examples.dial_in_preview import main
+from examples.calibration import main
 
 if __name__ == "__main__":
     main()
