@@ -17,20 +17,17 @@ Keyboard shortcuts in the preview window:
   ESC           : quit
 
 Scale accuracy:
-  FOVx returns the FOV across the full physical sensor (NATIVE_SENSOR_WIDTH px).
-  The capture resolution is narrower (CAMERA_WIDTH px), so the formula is:
+  When Init() is called, FOVx is calibrated to the capture width (2560 px), so
+  NATIVE_SENSOR_WIDTH == CAMERA_WIDTH and the formula simplifies to:
 
-      um_per_frame_px = FOVx(mag) / NATIVE_SENSOR_WIDTH
+      um_per_display_px = FOVx(mag) / display_w
 
-  NATIVE_SENSOR_WIDTH (3072) was back-calculated from a 1 mm reference at 60x:
-      NATIVE_SENSOR_WIDTH = CAMERA_WIDTH / (displayed_mm / actual_mm)
-                          = 2560 / (1.2 / 1.0) ≈ 3072
+  If the scale is off at all magnifications by a constant factor, verify that
+  Init() was called before FOVx() and that NATIVE_SENSOR_WIDTH == CAMERA_WIDTH.
 
-  If the scale is off at all magnifications by a constant factor, adjust
-  NATIVE_SENSOR_WIDTH using the same formula with a fresh measurement.
-
-  The Magnification slider must match the actual optical magnification shown
-  on the scope body — FOVx is accurate when given the correct value.
+  The Magnification slider must match the actual optical magnification shown on
+  the scope body.  Use the scroll wheel or +/- keys to fine-tune if the zoom-ring
+  markings do not precisely match the slider integer steps.
 """
 import ctypes
 import importlib
@@ -57,11 +54,9 @@ MAG_MIN = 20
 MAG_MAX = 220
 MAG_DEFAULT = 50
 
-# FOVx returns the optical FOV across the full physical sensor, independent of
-# capture resolution.  µm/pixel must therefore use the native sensor pixel width,
-# not the capture width.  Back-calculated from a 1 mm reference at 60x:
-#   NATIVE_SENSOR_WIDTH = CAMERA_WIDTH / (displayed_mm / actual_mm)
-#                       = 2560 / (1.2 / 1.0) ≈ 3072
+# With Init() called, FOVx is calibrated to the capture resolution, so this
+# equals CAMERA_WIDTH.  Adjust only if scale is off by a constant factor at all
+# magnifications after verifying Init() runs at startup.
 NATIVE_SENSOR_WIDTH = 2560
 
 PREVIEW_WINDOW = "Dino-Lite Calibration  [click=measure  c=clear  s=snapshot  ESC=quit]"
