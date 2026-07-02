@@ -1,12 +1,13 @@
 """
-Automatically detect parallel lines in a live Dino-Lite image and report their
-spacing in physical units using the microscope's FOVx calibration.
+Measure the physical width of a bright gap between two blades using a live
+Dino-Lite image and the microscope's FOVx calibration.
 
-Typical targets: PCB traces, ruled gratings, fibre arrays, micro-scratches.
+Only bright (above-threshold) regions are reported, labelled "gap".  Both
+blade edges must be visible in the frame for a valid measurement.
 
 Controls window trackbars:
-  - Threshold : intensity value (0–255) separating bright lines from dark gaps
-  - Min Width : minimum feature width in display pixels (filters noise)
+  - Threshold : intensity value (0–255); pixels above this count as gap
+  - Min Width : minimum gap width in display pixels (filters noise)
   - Magnify x : current objective magnification (20–220x) for scale bar
 
 Keyboard shortcuts in the preview window:
@@ -16,23 +17,34 @@ Keyboard shortcuts in the preview window:
 
 Detection algorithm — see line_spacing_method.md for full details.
   1. Gaussian blur to suppress MJPEG compression noise.
-  2. Dominant line angle found via Sobel gradient histogram (no Hough needed).
-  3. Frame rotated so lines are horizontal.
-  4. Per-row mean intensity gives a 1-D profile across the lines.
-  5. Profile thresholded → contiguous bright (line) and dark (gap) segments.
-  6. Segment widths converted to µm via FOVx calibration.
+  2. Dominant blade-edge angle found via Sobel gradient histogram using only
+     the top 10% strongest gradients (blade edges), ignoring surface texture.
+  3. Frame rotated so blade edges are horizontal.
+  4. Per-row mean intensity gives a 1-D profile perpendicular to the edges.
+  5. Profile thresholded → contiguous bright (gap) segments kept; dark regions
+     and segments narrower than Min Width are discarded.
+  6. Gap widths converted to µm via FOVx calibration.
   7. Displayed values are the median over the last SMOOTHING_FRAMES frames.
+
+Public API for use from other scripts:
+  from measure_line_spacing import MeasurementSession, MeasurementReading
+  session = MeasurementSession(magnification=220, exposure=400, threshold=180)
+  threading.Thread(target=session._run, daemon=True).start()
+  readings = session.measure()   # list[MeasurementReading]
 """
 import math
 import sys
+import threading
 import time
 from collections import deque
 from pathlib import Path
+from typing import NamedTuple
 
 import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from dino_helpers import (
     CameraReader,
@@ -92,10 +104,14 @@ def _find_line_angle(gray: np.ndarray) -> float:
     mag = np.hypot(sobelx, sobely)
     if mag.max() < 1e-6:
         return 0.0
+    # Only use the top 10% strongest gradients — these are the sharp blade edges,
+    # not surface texture or reflections which would skew the angle estimate.
+    strong = mag >= np.percentile(mag, 90)
+    weights = np.where(strong, mag, 0.0)
     # Edge direction = gradient direction + 90°, mapped to [0, 180)
     edge_angles = (np.degrees(np.arctan2(sobely, sobelx)) + 90.0) % 180.0
     indices = np.clip(edge_angles.astype(np.int32), 0, 179)
-    bins = np.bincount(indices.ravel(), weights=mag.ravel(), minlength=180)
+    bins = np.bincount(indices.ravel(), weights=weights.ravel(), minlength=180)
     peak = int(np.argmax(bins))
     return float(peak) if peak <= 90 else float(peak - 180)
 
@@ -164,12 +180,12 @@ def detect_line_spacings(
     min_width: int,
 ) -> tuple[list, list[float], list[str]]:
     """
-    Detect bright (line) and dark (gap) features via 1-D intensity projection.
+    Detect bright (above-threshold) gap features via 1-D intensity projection.
 
     Returns:
         edge_segments : (x1,y1,x2,y2) boundary line for each feature edge
         widths_px     : width in pixels of each detected feature
-        labels        : "line" or "gap" for each feature
+        labels        : "gap" for each detected feature
     """
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (9, 9), 0)
@@ -185,14 +201,13 @@ def detect_line_spacings(
     widths_px: list[float] = []
     labels: list[str] = []
 
-    profile_len = len(profile)
     for start, end, is_bright in features:
-        if start == 0 or end == profile_len:
-            continue  # truncated by frame edge — background, not a feature of interest
+        if not is_bright:
+            continue  # only report bright (above-threshold) features
         edge_segments.append(_row_to_segment(start, angle, frame.shape))
         edge_segments.append(_row_to_segment(end,   angle, frame.shape))
         widths_px.append(float(end - start))
-        labels.append("line" if is_bright else "gap")
+        labels.append("gap")
 
     return edge_segments, widths_px, labels
 
@@ -202,13 +217,11 @@ def detect_line_spacings(
 # ---------------------------------------------------------------------------
 
 def _draw_edges(frame, segments: list) -> None:
-    """Draw edge lines; odd/even pairs are (start, end) boundaries of one feature."""
-    LINE_COLOUR = (0, 255, 0)
-    GAP_COLOUR  = (0, 165, 255)
-    for i, (x1, y1, x2, y2) in enumerate(segments):
-        colour = LINE_COLOUR if (i // 2) % 2 == 0 else GAP_COLOUR
+    """Draw edge lines; odd/even pairs are (start, end) boundaries of one gap feature."""
+    GAP_COLOUR = (0, 165, 255)
+    for x1, y1, x2, y2 in segments:
         cv2.line(frame, (x1, y1), (x2, y2), (0, 0, 0), 4, cv2.LINE_AA)
-        cv2.line(frame, (x1, y1), (x2, y2), colour, 2, cv2.LINE_AA)
+        cv2.line(frame, (x1, y1), (x2, y2), GAP_COLOUR, 2, cv2.LINE_AA)
 
 
 def _draw_spacings(
@@ -234,140 +247,234 @@ def _nothing(_):
 
 
 # ---------------------------------------------------------------------------
+# Public API — MeasurementSession
+# ---------------------------------------------------------------------------
+
+class MeasurementReading(NamedTuple):
+    label: str       # "line" or "gap"
+    width_um: float  # physical wi  dth in micrometres
+    width_px: float  # width in display pixels
+
+
+class MeasurementSession:
+    """
+    Run the line-spacing preview loop in a background thread and expose a
+    thread-safe ``measure()`` method so external scripts can read the current
+    smoothed gap/line widths without coupling to the OpenCV event loop.
+
+    Usage::
+
+        session = MeasurementSession()
+        session.start()
+        readings = session.measure()   # list[MeasurementReading]
+        session.stop()
+
+    The preview window and controls remain fully interactive while the session
+    is running.  ``measure()`` returns the most recently computed smoothed
+    values; call it as often as needed — it never blocks.
+    """
+
+    def __init__(
+        self,
+        dnx64_path: str = DNX64_PATH,
+        device_index: int = DEVICE_INDEX,
+        cam_index: int = CAM_INDEX,
+        magnification: int = MAG_DEFAULT,
+        exposure: int = EXPOSURE,
+        led_level: int = LED_LEVEL,
+        auto_exposure: int = AUTO_EXPOSURE,
+        gain_boot: int = GAIN_BOOT,
+        threshold: int = 128,
+    ):
+        self._dnx64_path = dnx64_path
+        self._device_index = device_index
+        self._cam_index = cam_index
+        self._magnification = magnification
+        self._exposure = exposure
+        self._led_level = led_level
+        self._auto_exposure = auto_exposure
+        self._gain_boot = gain_boot
+        self._threshold = threshold
+
+        self._lock = threading.Lock()
+        self._latest_readings: list[MeasurementReading] = []
+        self._um_px: float = 1.0
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Start the preview loop in a background daemon thread."""
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Signal the preview loop to exit and wait for it."""
+        self._stop_event.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+
+    def measure(self) -> list[MeasurementReading]:
+        """Return the latest smoothed readings (may be empty before first detection)."""
+        with self._lock:
+            return list(self._latest_readings)
+
+    def _update_readings(self, spacings: list[float], labels: list[str]) -> None:
+        with self._lock:
+            um_px = self._um_px
+        readings = [
+            MeasurementReading(label=lbl, width_um=d * um_px, width_px=d)
+            for lbl, d in zip(labels, spacings)
+        ]
+        with self._lock:
+            self._latest_readings = readings
+
+    def _run(self) -> None:
+        microscope = init_microscope(self._dnx64_path, self._device_index)
+
+        cap = init_camera(self._cam_index, CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS)
+        if not cap.isOpened():
+            print("MeasurementSession: could not open camera.")
+            return
+
+        actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        display_w, display_h = display_size(CAMERA_WIDTH, CAMERA_HEIGHT)
+
+        cv2.namedWindow(PREVIEW_WINDOW, cv2.WINDOW_AUTOSIZE)
+        cv2.namedWindow(CONTROLS_WINDOW, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(CONTROLS_WINDOW, 640, 130)
+
+        cv2.createTrackbar("Threshold", CONTROLS_WINDOW, self._threshold, 255, _nothing)
+        cv2.createTrackbar("Min Width", CONTROLS_WINDOW, 15,  200, _nothing)
+        cv2.createTrackbar("Magnify x", CONTROLS_WINDOW,
+                           self._magnification - MAG_MIN, MAG_MAX - MAG_MIN, _nothing)
+
+        microscope.SetAutoExposure(self._device_index, self._auto_exposure)
+        time.sleep(0.1)
+        microscope.SetVideoProcAmp(GAIN_INDEX, self._gain_boot)
+        if self._auto_exposure == 0:
+            microscope.SetExposureValue(
+                self._device_index, clamp(self._exposure, EXPOSURE_MIN, EXPOSURE_MAX)
+            )
+        microscope.SetLEDState(self._device_index, 1)
+        microscope.SetFLCLevel(self._device_index, self._led_level)
+        time.sleep(0.25)
+
+        fov_um = microscope.FOVx(self._device_index, float(self._magnification))
+        um_px = um_per_pixel(fov_um, NATIVE_SENSOR_WIDTH, actual_w, display_w)
+        with self._lock:
+            self._um_px = um_px
+        prev_mag = self._magnification
+
+        reader = CameraReader(cap)
+        last_frame = None
+        last_segments: list = []
+        last_spacings: list[float] = []
+        last_labels: list[str] = []
+        spacing_history: deque[list[float]] = deque(maxlen=SMOOTHING_FRAMES)
+        label_history:   deque[list[str]]   = deque(maxlen=SMOOTHING_FRAMES)
+        detection_live = True
+
+        while not self._stop_event.is_set():
+            frame = reader.latest()
+            if frame is not None:
+                last_frame = frame
+
+            mag = cv2.getTrackbarPos("Magnify x", CONTROLS_WINDOW) + MAG_MIN
+            if mag != prev_mag:
+                fov_um = microscope.FOVx(self._device_index, float(mag))
+                um_px = um_per_pixel(fov_um, NATIVE_SENSOR_WIDTH, actual_w, display_w)
+                with self._lock:
+                    self._um_px = um_px
+                prev_mag = mag
+                spacing_history.clear()
+                label_history.clear()
+
+            if last_frame is not None:
+                if display_w != actual_w or display_h != actual_h:
+                    display = cv2.resize(last_frame, (display_w, display_h))
+                else:
+                    display = last_frame.copy()
+
+                if detection_live:
+                    threshold = cv2.getTrackbarPos("Threshold", CONTROLS_WINDOW)
+                    min_width = max(5, cv2.getTrackbarPos("Min Width", CONTROLS_WINDOW))
+                    last_segments, raw_spacings, raw_labels = detect_line_spacings(
+                        display, threshold, min_width
+                    )
+                    if raw_spacings:
+                        spacing_history.append(raw_spacings)
+                        label_history.append(raw_labels)
+
+                    if spacing_history:
+                        modal_n = max(
+                            set(len(s) for s in spacing_history),
+                            key=lambda n: sum(1 for s in spacing_history if len(s) == n),
+                        )
+                        matching_s = [s for s in spacing_history if len(s) == modal_n]
+                        matching_l = [l for l in label_history  if len(l) == modal_n]
+                        last_spacings = [
+                            float(np.median([s[i] for s in matching_s]))
+                            for i in range(modal_n)
+                        ]
+                        last_labels = matching_l[-1] if matching_l else []
+                    else:
+                        last_spacings = []
+                        last_labels = []
+
+                    self._update_readings(last_spacings, last_labels)
+
+                _draw_edges(display, last_segments)
+                if last_spacings:
+                    _draw_spacings(display, last_spacings, last_labels, um_px)
+                else:
+                    msg = "No features detected"
+                    cv2.putText(display, msg, (display_w - 290, 30),
+                                cv2.FONT_HERSHEY_COMPLEX, 0.65, (0, 0, 0), 3, cv2.LINE_AA)
+                    cv2.putText(display, msg, (display_w - 290, 30),
+                                cv2.FONT_HERSHEY_COMPLEX, 0.65, (0, 165, 255), 1, cv2.LINE_AA)
+
+                if not detection_live:
+                    cv2.putText(display, "FROZEN", (15, display_h - 50),
+                                cv2.FONT_HERSHEY_COMPLEX, 0.8, (0, 0, 0), 4, cv2.LINE_AA)
+                    cv2.putText(display, "FROZEN", (15, display_h - 50),
+                                cv2.FONT_HERSHEY_COMPLEX, 0.8, (0, 165, 255), 2, cv2.LINE_AA)
+
+                draw_scale_bar(display, um_px)
+                cv2.imshow(PREVIEW_WINDOW, display)
+
+            key = cv2.waitKey(30) & 0xFF
+            if key == 27:
+                self._stop_event.set()
+                break
+            elif key == ord("d"):
+                detection_live = not detection_live
+                if not detection_live:
+                    spacing_history.clear()
+                    label_history.clear()
+                print("Detection", "live" if detection_live else "frozen")
+            elif key == ord("s") and last_frame is not None:
+                ts = time.strftime("%Y%m%d_%H%M%S")
+                fname = f"line_spacing_{ts}.png"
+                cv2.imwrite(fname, display)
+                parts = [f"{r.label}: {format_um(r.width_um)}" for r in self.measure()]
+                print(f"Saved: {fname}  |  {', '.join(parts) or 'none detected'}")
+
+        reader.stop()
+        cv2.destroyAllWindows()
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 def main():
-    microscope = init_microscope(DNX64_PATH, DEVICE_INDEX)
-
-    cap = init_camera(CAM_INDEX, CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS)
-    if not cap.isOpened():
-        print("Error: could not open camera. Check CAM_INDEX.")
-        return
-
-    actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    display_w, display_h = display_size(CAMERA_WIDTH, CAMERA_HEIGHT)
-    print(f"Camera: {actual_w}x{actual_h}  |  Display: {display_w}x{display_h}")
-
-    cv2.namedWindow(PREVIEW_WINDOW, cv2.WINDOW_AUTOSIZE)
-    cv2.namedWindow(CONTROLS_WINDOW, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(CONTROLS_WINDOW, 640, 130)
-
-    cv2.createTrackbar("Threshold", CONTROLS_WINDOW, 128, 255, _nothing)
-    cv2.createTrackbar("Min Width", CONTROLS_WINDOW, 15,  200, _nothing)
-    cv2.createTrackbar("Magnify x", CONTROLS_WINDOW, MAG_DEFAULT - MAG_MIN,
-                       MAG_MAX - MAG_MIN, _nothing)
-
-    microscope.SetAutoExposure(DEVICE_INDEX, AUTO_EXPOSURE)
-    time.sleep(0.1)
-    microscope.SetVideoProcAmp(GAIN_INDEX, GAIN_BOOT)
-    if AUTO_EXPOSURE == 0:
-        microscope.SetExposureValue(DEVICE_INDEX, clamp(EXPOSURE, EXPOSURE_MIN, EXPOSURE_MAX))
-    microscope.SetLEDState(DEVICE_INDEX, 1)
-    microscope.SetFLCLevel(DEVICE_INDEX, LED_LEVEL)
-    time.sleep(0.25)
-
-    fov_um = microscope.FOVx(DEVICE_INDEX, float(MAG_DEFAULT))
-    um_px = um_per_pixel(fov_um, NATIVE_SENSOR_WIDTH, actual_w, display_w)
-    prev_mag = MAG_DEFAULT
-
-    reader = CameraReader(cap)
-    last_frame = None
-    last_segments: list = []
-    last_spacings: list[float] = []
-    last_labels: list[str] = []
-    spacing_history: deque[list[float]] = deque(maxlen=SMOOTHING_FRAMES)
-    label_history:   deque[list[str]]   = deque(maxlen=SMOOTHING_FRAMES)
-    detection_live = True
-
+    session = MeasurementSession(exposure=400,led_level=2)
     print("d=freeze/unfreeze detection  s=snapshot  ESC=quit")
-
-    while True:
-        frame = reader.latest()
-        if frame is not None:
-            last_frame = frame
-
-        mag = cv2.getTrackbarPos("Magnify x", CONTROLS_WINDOW) + MAG_MIN
-        if mag != prev_mag:
-            fov_um = microscope.FOVx(DEVICE_INDEX, float(mag))
-            um_px = um_per_pixel(fov_um, NATIVE_SENSOR_WIDTH, actual_w, display_w)
-            print(f"FOVx({mag}x) = {fov_um:.1f} µm  →  {um_px:.4f} µm/display-px")
-            prev_mag = mag
-            spacing_history.clear()
-            label_history.clear()
-
-        if last_frame is not None:
-            if display_w != actual_w or display_h != actual_h:
-                display = cv2.resize(last_frame, (display_w, display_h))
-            else:
-                display = last_frame.copy()
-
-            if detection_live:
-                threshold = cv2.getTrackbarPos("Threshold", CONTROLS_WINDOW)
-                min_width = max(5, cv2.getTrackbarPos("Min Width", CONTROLS_WINDOW))
-                last_segments, raw_spacings, raw_labels = detect_line_spacings(
-                    display, threshold, min_width
-                )
-                if raw_spacings:
-                    spacing_history.append(raw_spacings)
-                    label_history.append(raw_labels)
-
-                # Smooth: median over frames that agree on feature count.
-                if spacing_history:
-                    modal_n = max(
-                        set(len(s) for s in spacing_history),
-                        key=lambda n: sum(1 for s in spacing_history if len(s) == n),
-                    )
-                    matching_s = [s for s in spacing_history if len(s) == modal_n]
-                    matching_l = [l for l in label_history  if len(l) == modal_n]
-                    last_spacings = [
-                        float(np.median([s[i] for s in matching_s]))
-                        for i in range(modal_n)
-                    ]
-                    last_labels = matching_l[-1] if matching_l else []
-                else:
-                    last_spacings = []
-                    last_labels = []
-
-            _draw_edges(display, last_segments)
-            if last_spacings:
-                _draw_spacings(display, last_spacings, last_labels, um_px)
-            else:
-                msg = "No features detected"
-                cv2.putText(display, msg, (display_w - 290, 30),
-                            cv2.FONT_HERSHEY_COMPLEX, 0.65, (0, 0, 0), 3, cv2.LINE_AA)
-                cv2.putText(display, msg, (display_w - 290, 30),
-                            cv2.FONT_HERSHEY_COMPLEX, 0.65, (0, 165, 255), 1, cv2.LINE_AA)
-
-            if not detection_live:
-                cv2.putText(display, "FROZEN", (15, display_h - 50),
-                            cv2.FONT_HERSHEY_COMPLEX, 0.8, (0, 0, 0), 4, cv2.LINE_AA)
-                cv2.putText(display, "FROZEN", (15, display_h - 50),
-                            cv2.FONT_HERSHEY_COMPLEX, 0.8, (0, 165, 255), 2, cv2.LINE_AA)
-
-            draw_scale_bar(display, um_px)
-            cv2.imshow(PREVIEW_WINDOW, display)
-
-        key = cv2.waitKey(30) & 0xFF
-        if key == 27:
-            break
-        elif key == ord("d"):
-            detection_live = not detection_live
-            if not detection_live:
-                spacing_history.clear()
-                label_history.clear()
-            print("Detection", "live" if detection_live else "frozen")
-        elif key == ord("s") and last_frame is not None:
-            ts = time.strftime("%Y%m%d_%H%M%S")
-            fname = f"line_spacing_{ts}.png"
-            cv2.imwrite(fname, display)
-            parts = [f"{lbl}: {format_um(d * um_px)}"
-                     for lbl, d in zip(last_labels, last_spacings)]
-            print(f"Saved: {fname}  |  {', '.join(parts) or 'none detected'}")
-
-    reader.stop()
-    cv2.destroyAllWindows()
+    session._run()  # run on main thread so OpenCV windows work on all platforms
 
 
 if __name__ == "__main__":
