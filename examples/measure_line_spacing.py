@@ -272,6 +272,11 @@ class MeasurementSession:
     The preview window and controls remain fully interactive while the session
     is running.  ``measure()`` returns the most recently computed smoothed
     values; call it as often as needed — it never blocks.
+
+    Pass ``record_path="out.mp4"`` to save the annotated preview (including
+    detected edges, gap width overlay, and scale bar) to an MP4 file for the
+    duration of the session. Recording stops automatically when ``stop()`` is
+    called or the window is closed.
     """
 
     def __init__(
@@ -285,6 +290,7 @@ class MeasurementSession:
         auto_exposure: int = AUTO_EXPOSURE,
         gain_boot: int = GAIN_BOOT,
         threshold: int = 128,
+        record_path: str | None = None,
     ):
         self._dnx64_path = dnx64_path
         self._device_index = device_index
@@ -295,6 +301,7 @@ class MeasurementSession:
         self._auto_exposure = auto_exposure
         self._gain_boot = gain_boot
         self._threshold = threshold
+        self._record_path = record_path
 
         self._lock = threading.Lock()
         self._latest_readings: list[MeasurementReading] = []
@@ -342,6 +349,16 @@ class MeasurementSession:
         actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         display_w, display_h = display_size(CAMERA_WIDTH, CAMERA_HEIGHT)
+
+        writer = None
+        if self._record_path:
+            fourcc = cv2.VideoWriter.fourcc(*"mp4v")
+            writer = cv2.VideoWriter(
+                self._record_path, fourcc, CAMERA_FPS, (display_w, display_h)
+            )
+            if not writer.isOpened():
+                print(f"MeasurementSession: could not open '{self._record_path}' for recording.")
+                writer = None
 
         cv2.namedWindow(PREVIEW_WINDOW, cv2.WINDOW_AUTOSIZE)
         cv2.namedWindow(CONTROLS_WINDOW, cv2.WINDOW_NORMAL)
@@ -445,6 +462,8 @@ class MeasurementSession:
 
                 draw_scale_bar(display, um_px)
                 cv2.imshow(PREVIEW_WINDOW, display)
+                if writer is not None:
+                    writer.write(display)
 
             key = cv2.waitKey(30) & 0xFF
             if key == 27:
@@ -464,6 +483,9 @@ class MeasurementSession:
                 print(f"Saved: {fname}  |  {', '.join(parts) or 'none detected'}")
 
         reader.stop()
+        if writer is not None:
+            writer.release()
+            print(f"Recording saved: {self._record_path}")
         cv2.destroyAllWindows()
 
 
