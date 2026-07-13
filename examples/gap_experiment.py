@@ -55,9 +55,9 @@ with open(f'raw_data/{name}.csv', 'w', newline='\n') as csvfile:
         progress.update(task1, advance=1)
         command = f"{target}\n"
         ser.write(command.encode())
-        time.sleep(2)
+        time.sleep(3)
         readings = session.measure()  # list[MeasurementReading]
-        time.sleep(1)
+        time.sleep(3)
         print(readings)
         writer.writerow([trial, target, readings[0].width_um, readings[0].width_px])
         trial = trial + 1
