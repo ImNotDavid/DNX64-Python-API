@@ -93,7 +93,7 @@ SMOOTHING_FRAMES = 10  # median over this many recent frames to reduce MJPEG noi
 
 def _find_line_angle(gray: np.ndarray) -> float:
     """
-    Dominant line angle in (-90, 90] degrees.
+    Dominant line angle in (-90, 90] degrees with sub-degree precision.
 
     Uses a Sobel gradient histogram weighted by gradient magnitude.  Edge
     normals are perpendicular to lines, so the line angle is the gradient
@@ -108,12 +108,17 @@ def _find_line_angle(gray: np.ndarray) -> float:
     # not surface texture or reflections which would skew the angle estimate.
     strong = mag >= np.percentile(mag, 90)
     weights = np.where(strong, mag, 0.0)
-    # Edge direction = gradient direction + 90°, mapped to [0, 180)
+    # Edge direction = gradient direction + 90°, mapped to [0, 180).
+    # Use a doubled-angle circular mean so 0° and 180° are treated as equivalent.
     edge_angles = (np.degrees(np.arctan2(sobely, sobelx)) + 90.0) % 180.0
-    indices = np.clip(edge_angles.astype(np.int32), 0, 179)
-    bins = np.bincount(indices.ravel(), weights=weights.ravel(), minlength=180)
-    peak = int(np.argmax(bins))
-    return float(peak) if peak <= 90 else float(peak - 180)
+    theta = np.deg2rad(edge_angles * 2.0)
+    x = float(np.sum(weights * np.cos(theta)))
+    y = float(np.sum(weights * np.sin(theta)))
+    if abs(x) < 1e-12 and abs(y) < 1e-12:
+        return 0.0
+
+    angle = 0.5 * math.degrees(math.atan2(y, x))
+    return float(angle) if angle > -90.0 else float(angle + 180.0)
 
 
 def _intensity_profile(gray: np.ndarray, angle_deg: float) -> np.ndarray:
