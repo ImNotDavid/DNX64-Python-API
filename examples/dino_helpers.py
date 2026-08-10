@@ -7,7 +7,7 @@ measurement utilities that are common across multiple example scripts.
 Typical usage:
     from dino_helpers import (
         init_microscope, init_camera, CameraReader, display_size,
-        um_per_pixel, format_um, clamp, wait_for_settled,
+        um_per_pixel, format_um, clamp, wait_for_settled, get_unique_filename,
         draw_scale_bar, draw_measurement, overlay_text,
     )
 """
@@ -15,6 +15,7 @@ Typical usage:
 import ctypes
 import importlib
 import math
+import os
 import threading
 import time
 
@@ -146,6 +147,24 @@ def clamp(value, lo, hi):
 
 
 # ---------------------------------------------------------------------------
+# File naming
+# ---------------------------------------------------------------------------
+
+def get_unique_filename(filename: str) -> str:
+    """
+    Return a filename (without extension) not already used by a
+    ``raw_data/{filename}.csv``, by appending an incrementing suffix to the
+    original base name: ``name``, ``name_0``, ``name_1``, ``name_2``, ...
+    """
+    base = filename
+    index = 0
+    while os.path.exists(f'raw_data/{filename}.csv'):
+        filename = f'{base}_{index}'
+        index += 1
+    return filename
+
+
+# ---------------------------------------------------------------------------
 # Settling / stability polling
 # ---------------------------------------------------------------------------
 
@@ -155,6 +174,7 @@ def wait_for_settled(
     poll_interval: float = 0.3,
     stable_reads: int = 5,
     tolerance_px: float = 1.0,
+    min_window_frames: int = 6,
     timeout: float = 20.0,
 ):
     """
@@ -170,9 +190,17 @@ def wait_for_settled(
     look stable either) and polls every ``poll_interval`` seconds — kept
     above the camera's frame period so each poll is very likely a distinct
     frame, not a repeat of the last one — until ``stable_reads`` consecutive
-    readings agree within ``tolerance_px`` of each other. Falls back to the
-    last readings seen once ``timeout`` is reached (possibly ``[]`` if
-    nothing was ever detected).
+    readings agree within ``tolerance_px`` of each other.
+
+    Agreement alone isn't enough right after a reset: with very few frames
+    behind it, the smoothing median is close to raw per-frame detection
+    noise, and small moves (a pixel or less of real signal) can look
+    "stable" purely by quantization coincidence before any real averaging
+    has happened. So this also requires ``session.window_depth()`` to have
+    reached ``min_window_frames`` before accepting a stable reading.
+
+    Falls back to the last readings seen once ``timeout`` is reached
+    (possibly ``[]`` if nothing was ever detected).
     """
     session.reset()
     start = time.time()
@@ -186,7 +214,7 @@ def wait_for_settled(
             px = readings[0].width_px
             if last_px is not None and abs(px - last_px) <= tolerance_px:
                 consecutive += 1
-                if consecutive >= stable_reads:
+                if consecutive >= stable_reads and session.window_depth() >= min_window_frames:
                     return readings
             else:
                 consecutive = 0

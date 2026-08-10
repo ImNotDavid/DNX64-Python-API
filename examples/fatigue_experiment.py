@@ -1,5 +1,5 @@
 from measure_line_spacing import MeasurementSession
-from dino_helpers import wait_for_settled
+from dino_helpers import wait_for_settled, get_unique_filename
 import serial
 import csv
 import time
@@ -7,19 +7,10 @@ import numpy as np
 import os
 from rich.progress import Progress
 
-SWEEP_LIMITS = [50,350] # We want to avoid any possible edge case inaccuracies 
+SWEEP_LIMITS = [50,350] # We want to avoid any possible edge case inaccuracies
 FILE_NAME = 'fatigue_waves'  # Without Extension
 REPEATS = 400
 INTERVAL = 10
-
-
-
-def get_unique_filename(filename):
-    index = 0
-    while os.path.exists(f'raw_data/{filename}.csv'):
-        filename=f'{filename}_{index}'
-        index = index+1
-    return filename
 
 name = get_unique_filename(FILE_NAME)
 

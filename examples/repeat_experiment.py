@@ -1,5 +1,5 @@
 from measure_line_spacing import MeasurementSession
-from dino_helpers import wait_for_settled
+from dino_helpers import wait_for_settled, get_unique_filename
 import serial
 import csv
 import time
@@ -10,16 +10,7 @@ from rich.progress import Progress
 SWEEP_LIMITS = [0,400]
 FILE_NAME = 'repeat_waves'  # Without Extension
 INTERVAL_SIZE = 10  # 10μm intervals
-REPEAT_NO = 20 # 20 Sweeps 
-
-
-
-def get_unique_filename(filename):
-    index = 0
-    while os.path.exists(f'raw_data/{filename}.csv'):
-        filename=f'{filename}_{index}'
-        index = index+1
-    return filename
+REPEAT_NO = 20 # 20 Sweeps
 
 name = get_unique_filename(FILE_NAME)
 

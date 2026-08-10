@@ -134,28 +134,62 @@ def _intensity_profile(gray: np.ndarray, angle_deg: float) -> np.ndarray:
     return rotated.mean(axis=1)  # shape (h,)
 
 
+def _subpixel_crossing(profile: np.ndarray, i: int, threshold: float) -> float:
+    """
+    Linearly-interpolated fractional row where `profile` crosses `threshold`
+    between rows i-1 and i. `_find_features` only calls this at an index
+    where the threshold comparison actually flips, so `threshold` is
+    guaranteed to lie between profile[i-1] and profile[i] (in either
+    direction); falls back to the raw integer row if the two samples are
+    numerically identical (guards a div-by-zero that shouldn't occur given
+    a real crossing, but noise makes "shouldn't" worth guarding anyway).
+    """
+    if i <= 0 or i >= len(profile):
+        return float(i)
+    y0, y1 = float(profile[i - 1]), float(profile[i])
+    denom = y1 - y0
+    if abs(denom) < 1e-6:
+        return float(i)
+    frac = clamp((threshold - y0) / denom, 0.0, 1.0)
+    return (i - 1) + frac
+
+
 def _find_features(
     profile: np.ndarray, threshold: int, min_width: int
-) -> list[tuple[int, int, bool]]:
+) -> list[tuple[float, float, bool]]:
     """
-    Segment profile into contiguous bright (≥ threshold) and dark (< threshold)
+    Segment profile into contiguous bright (>= threshold) and dark (< threshold)
     runs.  Returns list of (row_start, row_end, is_bright); only runs at least
-    min_width rows wide are kept.
+    min_width rows wide are kept (min_width is a noise filter measured on the
+    whole-row grid, not a precision target).
+
+    Boundaries are sub-pixel: rather than snapping to the row where the
+    thresholded profile flips, each boundary is linearly interpolated to the
+    fractional row where the underlying (pre-threshold) intensity actually
+    crosses `threshold`. Without this, every measurement is quantized to
+    whole profile rows (~1px, ~1-1.5um at typical magnification here) —
+    interpolating recovers sub-pixel precision from the same data. Adjacent
+    runs share the same interpolated boundary (computed once, reused as both
+    the end of one run and the start of the next).
     """
     if len(profile) == 0:
         return []
     above = profile >= threshold
-    features: list[tuple[int, int, bool]] = []
-    start = 0
+    n = len(above)
+    features: list[tuple[float, float, bool]] = []
+    start_idx = 0
+    start_row = 0.0
     current = bool(above[0])
-    for i in range(1, len(above)):
+    for i in range(1, n):
         if bool(above[i]) != current:
-            if i - start >= min_width:
-                features.append((start, i, current))
-            start = i
+            if i - start_idx >= min_width:
+                end_row = _subpixel_crossing(profile, i, threshold)
+                features.append((start_row, end_row, current))
+            start_idx = i
+            start_row = _subpixel_crossing(profile, i, threshold)
             current = bool(above[i])
-    if len(above) - start >= min_width:
-        features.append((start, len(above), current))
+    if n - start_idx >= min_width:
+        features.append((start_row, float(n), current))
     return features
 
 
@@ -311,6 +345,7 @@ class MeasurementSession:
         self._lock = threading.Lock()
         self._latest_readings: list[MeasurementReading] = []
         self._um_px: float = 1.0
+        self._window_depth: int = 0
         self._stop_event = threading.Event()
         self._reset_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -341,12 +376,24 @@ class MeasurementSession:
         """
         with self._lock:
             self._latest_readings = []
+            self._window_depth = 0
         self._reset_event.set()
 
     def measure(self) -> list[MeasurementReading]:
         """Return the latest smoothed readings (may be empty before first detection)."""
         with self._lock:
             return list(self._latest_readings)
+
+    def window_depth(self) -> int:
+        """
+        Number of frames currently contributing to the smoothing median
+        (0 right after ``reset()``, growing up to SMOOTHING_FRAMES). A
+        "stable" reading built from very few frames is still mostly raw,
+        unaveraged per-frame detection noise — useful for callers deciding
+        whether a reading is trustworthy yet, not just unchanging.
+        """
+        with self._lock:
+            return self._window_depth
 
     def _update_readings(self, spacings: list[float], labels: list[str]) -> None:
         with self._lock:
@@ -452,6 +499,8 @@ class MeasurementSession:
                     if raw_spacings:
                         spacing_history.append(raw_spacings)
                         label_history.append(raw_labels)
+                        with self._lock:
+                            self._window_depth = len(spacing_history)
 
                     if spacing_history:
                         modal_n = max(
