@@ -7,7 +7,7 @@ measurement utilities that are common across multiple example scripts.
 Typical usage:
     from dino_helpers import (
         init_microscope, init_camera, CameraReader, display_size,
-        um_per_pixel, format_um, clamp,
+        um_per_pixel, format_um, clamp, wait_for_settled,
         draw_scale_bar, draw_measurement, overlay_text,
     )
 """
@@ -143,6 +143,59 @@ def format_um(um: float) -> str:
 
 def clamp(value, lo, hi):
     return max(lo, min(hi, value))
+
+
+# ---------------------------------------------------------------------------
+# Settling / stability polling
+# ---------------------------------------------------------------------------
+
+def wait_for_settled(
+    session,
+    min_wait: float = 1.0,
+    poll_interval: float = 0.3,
+    stable_reads: int = 5,
+    tolerance_px: float = 1.0,
+    timeout: float = 20.0,
+):
+    """
+    Poll ``session.measure()`` until the reported gap width stops changing.
+
+    A fixed sleep before measuring doesn't account for move distance: a
+    stage commanded to move further takes longer to arrive, so a fixed wait
+    under-measures larger moves specifically. This calls ``session.reset()``
+    first to discard the rolling smoothing window — without that, the
+    median blends in frames from before the move and a stale pre-move
+    reading can look "settled" immediately. It then waits at least
+    ``min_wait`` seconds (so a stage that hasn't started moving yet can't
+    look stable either) and polls every ``poll_interval`` seconds — kept
+    above the camera's frame period so each poll is very likely a distinct
+    frame, not a repeat of the last one — until ``stable_reads`` consecutive
+    readings agree within ``tolerance_px`` of each other. Falls back to the
+    last readings seen once ``timeout`` is reached (possibly ``[]`` if
+    nothing was ever detected).
+    """
+    session.reset()
+    start = time.time()
+    time.sleep(min_wait)
+    readings = []
+    consecutive = 0
+    last_px = None
+    while time.time() - start < timeout:
+        readings = session.measure()
+        if readings:
+            px = readings[0].width_px
+            if last_px is not None and abs(px - last_px) <= tolerance_px:
+                consecutive += 1
+                if consecutive >= stable_reads:
+                    return readings
+            else:
+                consecutive = 0
+            last_px = px
+        else:
+            consecutive = 0
+            last_px = None
+        time.sleep(poll_interval)
+    return readings
 
 
 # ---------------------------------------------------------------------------

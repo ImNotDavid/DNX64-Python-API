@@ -1,4 +1,5 @@
 from measure_line_spacing import MeasurementSession
+from dino_helpers import wait_for_settled
 import serial
 import csv
 import time
@@ -56,13 +57,14 @@ with open(f'raw_data/{name}.csv', 'w', newline='\n') as csvfile:
             progress.update(task1, advance=1)
             command = f"{target}\n"
             ser.write(command.encode())
-            time.sleep(3)
-            readings = session.measure()  # list[MeasurementReading]
-            time.sleep(3)
+            readings = wait_for_settled(session)  # list[MeasurementReading]
             print(readings)
-            writer.writerow([trial, target, readings[0].width_um, readings[0].width_px,repeat])
+            if readings:
+                writer.writerow([trial, target, readings[0].width_um, readings[0].width_px, repeat])
+            else:
+                print(f"WARNING: no stable reading for target={target} (trial {trial})")
+                writer.writerow([trial, target, '', '', repeat])
             trial = trial + 1
-        repeat = repeat + 1
 progress.stop()
 
 

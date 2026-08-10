@@ -312,6 +312,7 @@ class MeasurementSession:
         self._latest_readings: list[MeasurementReading] = []
         self._um_px: float = 1.0
         self._stop_event = threading.Event()
+        self._reset_event = threading.Event()
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -327,6 +328,20 @@ class MeasurementSession:
         self._stop_event.set()
         if self._thread:
             self._thread.join(timeout=5)
+
+    def reset(self) -> None:
+        """
+        Discard the rolling smoothing window (and the last reported readings)
+        so that ``measure()`` only reflects frames captured after this call.
+
+        Call this right after commanding a move: without it, the median over
+        SMOOTHING_FRAMES keeps blending in frames from *before* the move,
+        which can make a stale pre-move reading look "settled" to a caller
+        polling for stability.
+        """
+        with self._lock:
+            self._latest_readings = []
+        self._reset_event.set()
 
     def measure(self) -> list[MeasurementReading]:
         """Return the latest smoothed readings (may be empty before first detection)."""
@@ -401,6 +416,13 @@ class MeasurementSession:
         detection_live = True
 
         while not self._stop_event.is_set():
+            if self._reset_event.is_set():
+                spacing_history.clear()
+                label_history.clear()
+                last_spacings = []
+                last_labels = []
+                self._reset_event.clear()
+
             frame = reader.latest()
             if frame is not None:
                 last_frame = frame

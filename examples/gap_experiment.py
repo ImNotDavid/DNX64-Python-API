@@ -1,5 +1,5 @@
 from measure_line_spacing import MeasurementSession
-import threading
+from dino_helpers import wait_for_settled
 import serial
 import csv
 import time
@@ -33,10 +33,12 @@ print(readings)
 
 # Generate targets
 targets = []
+intervals = []
 for interval in INTERVAL_LIST:
     temp = np.arange(SWEEP_LIMITS[0], SWEEP_LIMITS[1] + interval, interval)
     sweep = np.append(temp,temp[::-1])
     targets = np.append(targets,sweep)
+    intervals = np.append(intervals,[interval]*len(sweep))
 
 print(targets)
 
@@ -50,17 +52,20 @@ with open(f'raw_data/{name}.csv', 'w', newline='\n') as csvfile:
                         delimiter=',',
                         quotechar='|',
                         quoting=csv.QUOTE_MINIMAL)
-    writer.writerow(['Trial', 'Target (um)', 'Measured (um)', 'Raw (px)'])
+    writer.writerow(['Trial', 'Target (um)', 'Measured (um)', 'Raw (px)','Movement Increment'])
     for target in targets:
-        progress.update(task1, advance=1)
+        interval = intervals[trial]
         command = f"{target}\n"
         ser.write(command.encode())
-        time.sleep(3)
-        readings = session.measure()  # list[MeasurementReading]
-        time.sleep(3)
+        readings = wait_for_settled(session)  # list[MeasurementReading]
         print(readings)
-        writer.writerow([trial, target, readings[0].width_um, readings[0].width_px])
+        if readings:
+            writer.writerow([trial, target, readings[0].width_um, readings[0].width_px, interval])
+        else:
+            print(f"WARNING: no stable reading for target={target} (trial {trial})")
+            writer.writerow([trial, target, '', '',interval])
         trial = trial + 1
+        progress.update(task1, advance=1)
 progress.stop()
 
 

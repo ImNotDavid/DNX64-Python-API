@@ -1,5 +1,5 @@
 from measure_line_spacing import MeasurementSession
-import threading
+from dino_helpers import wait_for_settled
 import serial
 import csv
 import time
@@ -9,7 +9,7 @@ from rich.progress import Progress
 
 SWEEP_LIMITS = [50,350] # We want to avoid any possible edge case inaccuracies 
 FILE_NAME = 'fatigue_waves'  # Without Extension
-REPEATS = 100
+REPEATS = 400
 INTERVAL = 10
 
 
@@ -41,7 +41,10 @@ extremes = np.empty((REPEATS))
 extremes[::2] = SWEEP_LIMITS[0]
 extremes[1::2] = SWEEP_LIMITS[1]
 targets = np.append(targets,extremes)
-targets = np.append(targets,sweep)
+targets = np.append(targets,sweep) # Middle
+targets = np.append(targets,extremes)
+targets = np.append(targets,sweep) # Final
+
 print(targets)
 
 task1 = None
@@ -59,11 +62,13 @@ with open(f'raw_data/{name}.csv', 'w', newline='\n') as csvfile:
         progress.update(task1, advance=1)
         command = f"{target}\n"
         ser.write(command.encode())
-        time.sleep(3)
-        readings = session.measure()  # list[MeasurementReading]
-        time.sleep(3)
+        readings = wait_for_settled(session)  # list[MeasurementReading]
         print(readings)
-        writer.writerow([trial, target, readings[0].width_um, readings[0].width_px])
+        if readings:
+            writer.writerow([trial, target, readings[0].width_um, readings[0].width_px])
+        else:
+            print(f"WARNING: no stable reading for target={target} (trial {trial})")
+            writer.writerow([trial, target, '', ''])
         trial = trial + 1
 progress.stop()
 
