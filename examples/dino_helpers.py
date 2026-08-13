@@ -174,7 +174,7 @@ def wait_for_settled(
     poll_interval: float = 0.3,
     stable_reads: int = 5,
     tolerance_px: float = 1.0,
-    min_window_frames: int = 6,
+    min_window_frames: int = 8,
     timeout: float = 20.0,
 ):
     """
@@ -190,7 +190,8 @@ def wait_for_settled(
     look stable either) and polls every ``poll_interval`` seconds — kept
     above the camera's frame period so each poll is very likely a distinct
     frame, not a repeat of the last one — until ``stable_reads`` consecutive
-    readings agree within ``tolerance_px`` of each other.
+    readings agree within ``tolerance_px`` of each other *and* report the
+    same number of detected features.
 
     Agreement alone isn't enough right after a reset: with very few frames
     behind it, the smoothing median is close to raw per-frame detection
@@ -198,6 +199,15 @@ def wait_for_settled(
     "stable" purely by quantization coincidence before any real averaging
     has happened. So this also requires ``session.window_depth()`` to have
     reached ``min_window_frames`` before accepting a stable reading.
+
+    The feature-count check guards a different failure: MeasurementSession
+    picks the modal feature count by majority vote over its window, so a
+    spurious extra detection (glare, dust, a reflection) flickering in and
+    out can occasionally win that vote — and readings[0] then refers to an
+    entirely different, wrong feature that happens to look numerically
+    stable for a few polls. Requiring the *count* to also hold steady across
+    the whole streak catches that even when the wrong feature's width
+    coincidentally passes the tolerance check.
 
     Falls back to the last readings seen once ``timeout`` is reached
     (possibly ``[]`` if nothing was ever detected).
@@ -208,20 +218,28 @@ def wait_for_settled(
     readings = []
     consecutive = 0
     last_px = None
+    last_count = None
     while time.time() - start < timeout:
         readings = session.measure()
         if readings:
             px = readings[0].width_px
-            if last_px is not None and abs(px - last_px) <= tolerance_px:
+            count = len(readings)
+            if (
+                last_px is not None
+                and count == last_count
+                and abs(px - last_px) <= tolerance_px
+            ):
                 consecutive += 1
                 if consecutive >= stable_reads and session.window_depth() >= min_window_frames:
                     return readings
             else:
                 consecutive = 0
             last_px = px
+            last_count = count
         else:
             consecutive = 0
             last_px = None
+            last_count = None
         time.sleep(poll_interval)
     return readings
 
