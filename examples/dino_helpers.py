@@ -7,7 +7,8 @@ measurement utilities that are common across multiple example scripts.
 Typical usage:
     from dino_helpers import (
         init_microscope, init_camera, CameraReader, display_size,
-        um_per_pixel, format_um, clamp, wait_for_settled, get_unique_filename,
+        um_per_pixel, format_um, clamp, get_unique_filename,
+        wait_for_move_complete, wait_for_frames,
         draw_scale_bar, draw_measurement, overlay_text,
     )
 """
@@ -165,83 +166,50 @@ def get_unique_filename(filename: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Settling / stability polling
+# Serial handshake / settling
 # ---------------------------------------------------------------------------
 
-def wait_for_settled(
-    session,
-    min_wait: float = 1.0,
-    poll_interval: float = 0.3,
-    stable_reads: int = 5,
-    tolerance_px: float = 1.0,
-    min_window_frames: int = 8,
-    timeout: float = 20.0,
-):
+def wait_for_move_complete(ser, settle: float = 0.1):
     """
-    Poll ``session.measure()`` until the reported gap width stops changing.
+    Block until the firmware reports a completed move: a single line
+    containing the device's own self-reported gap measurement, in
+    micrometres. Relies on ``ser``'s own configured timeout (the experiment
+    scripts open the port with a generous one). Returns the parsed float,
+    or ``None`` if nothing valid arrived before that timeout — e.g. dropped
+    serial data — so callers can warn and carry on rather than hang.
 
-    A fixed sleep before measuring doesn't account for move distance: a
-    stage commanded to move further takes longer to arrive, so a fixed wait
-    under-measures larger moves specifically. This calls ``session.reset()``
-    first to discard the rolling smoothing window — without that, the
-    median blends in frames from before the move and a stale pre-move
-    reading can look "settled" immediately. It then waits at least
-    ``min_wait`` seconds (so a stage that hasn't started moving yet can't
-    look stable either) and polls every ``poll_interval`` seconds — kept
-    above the camera's frame period so each poll is very likely a distinct
-    frame, not a repeat of the last one — until ``stable_reads`` consecutive
-    readings agree within ``tolerance_px`` of each other *and* report the
-    same number of detected features.
-
-    Agreement alone isn't enough right after a reset: with very few frames
-    behind it, the smoothing median is close to raw per-frame detection
-    noise, and small moves (a pixel or less of real signal) can look
-    "stable" purely by quantization coincidence before any real averaging
-    has happened. So this also requires ``session.window_depth()`` to have
-    reached ``min_window_frames`` before accepting a stable reading.
-
-    The feature-count check guards a different failure: MeasurementSession
-    picks the modal feature count by majority vote over its window, so a
-    spurious extra detection (glare, dust, a reflection) flickering in and
-    out can occasionally win that vote — and readings[0] then refers to an
-    entirely different, wrong feature that happens to look numerically
-    stable for a few polls. Requiring the *count* to also hold steady across
-    the whole streak catches that even when the wrong feature's width
-    coincidentally passes the tolerance check.
-
-    Falls back to the last readings seen once ``timeout`` is reached
-    (possibly ``[]`` if nothing was ever detected).
+    Sleeps ``settle`` seconds before returning, regardless of outcome: the
+    firmware needs a brief gap after sending its ack before it's ready for
+    the next command, and writing back-to-back with no pause makes it fall
+    behind. Single exit point so that delay always applies, success or not.
     """
-    session.reset()
+    line = ser.readline()
+    value = None
+    if line:
+        try:
+            print(line)
+            value = float(line.decode(errors="ignore").strip())
+        except ValueError:
+            value = None
+    time.sleep(settle)
+    return value
+
+
+def wait_for_frames(session, count: int = 8, poll_interval: float = 0.1, timeout: float = 5.0):
+    """
+    Block until ``session.window_depth()`` reaches ``count`` frames (or
+    ``timeout``), then return ``session.measure()``.
+
+    Use this once you already know the stage has stopped moving — e.g. from
+    ``wait_for_move_complete`` — and just want a few fresh post-move frames
+    for the optical reading to median-average over, rather than trusting a
+    single noisy frame. Call ``session.reset()`` first so those frames don't
+    include anything from before the move.
+    """
     start = time.time()
-    time.sleep(min_wait)
-    readings = []
-    consecutive = 0
-    last_px = None
-    last_count = None
-    while time.time() - start < timeout:
-        readings = session.measure()
-        if readings:
-            px = readings[0].width_px
-            count = len(readings)
-            if (
-                last_px is not None
-                and count == last_count
-                and abs(px - last_px) <= tolerance_px
-            ):
-                consecutive += 1
-                if consecutive >= stable_reads and session.window_depth() >= min_window_frames:
-                    return readings
-            else:
-                consecutive = 0
-            last_px = px
-            last_count = count
-        else:
-            consecutive = 0
-            last_px = None
-            last_count = None
+    while session.window_depth() < count and time.time() - start < timeout:
         time.sleep(poll_interval)
-    return readings
+    return session.measure()
 
 
 # ---------------------------------------------------------------------------
