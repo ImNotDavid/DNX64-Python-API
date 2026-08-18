@@ -8,16 +8,17 @@ from rich.progress import Progress
 
 SWEEP_LIMITS = [50,350] # We want to avoid any possible edge case inaccuracies
 FILE_NAME = 'fatigue_waves'  # Without Extension
+OUTPUT_DIR = 'raw_data/fatigue'
 REPEATS = 400
 INTERVAL = 10
 
-name = get_unique_filename(FILE_NAME)
+name = get_unique_filename(FILE_NAME, subdir='fatigue')
 
 # Setup
 ser = serial.Serial('COM6',115200,timeout=10)
 ser.write(b"0\n")
 wait_for_move_complete(ser)  # consume the ack for the homing move
-session = MeasurementSession(magnification=220,exposure=400,threshold=128,record_path=f"raw_data/{name}.mp4")
+session = MeasurementSession(magnification=220,exposure=400,threshold=128,record_path=f"{OUTPUT_DIR}/{name}.mp4")
 session.start()
 time.sleep(10)  # wait for camera
 readings = session.measure()  # list[MeasurementReading]
@@ -43,7 +44,7 @@ trial = 0
 progress = Progress()
 progress.start()
 task1 = progress.add_task("[cyan]Experiment Progress", total=len(targets))
-with open(f'raw_data/{name}.csv', 'w', newline='\n') as csvfile:
+with open(f'{OUTPUT_DIR}/{name}.csv', 'w', newline='\n') as csvfile:
     writer = csv.writer(csvfile,
                         delimiter=',',
                         quotechar='|',
@@ -56,7 +57,7 @@ with open(f'raw_data/{name}.csv', 'w', newline='\n') as csvfile:
         if device_um is None:
             print(f"WARNING: no move-complete ack for target={target} (trial {trial})")
         session.reset()
-        readings = wait_for_frames(session)  # list[MeasurementReading]
+        readings = wait_for_frames(session, trial=trial)  # list[MeasurementReading]
         print(device_um, readings)
         if readings:
             writer.writerow([trial, target, readings[0].width_um, readings[0].width_px, device_um])

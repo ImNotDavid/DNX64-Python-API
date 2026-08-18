@@ -316,6 +316,11 @@ class MeasurementSession:
     detected edges, gap width overlay, and scale bar) to an MP4 file for the
     duration of the session. Recording stops automatically when ``stop()`` is
     called or the window is closed.
+
+    Pass ``min_width`` to set the initial "Min Width" trackbar value (still
+    adjustable live from the controls window). Call ``set_trial()`` — or pass
+    ``trial=`` to ``dino_helpers.wait_for_frames`` — to overlay a trial number
+    on both the live preview and the recorded video.
     """
 
     def __init__(
@@ -329,6 +334,7 @@ class MeasurementSession:
         auto_exposure: int = AUTO_EXPOSURE,
         gain_boot: int = GAIN_BOOT,
         threshold: int = 128,
+        min_width: int = 5,
         record_path: str | None = None,
     ):
         self._dnx64_path = dnx64_path
@@ -340,12 +346,14 @@ class MeasurementSession:
         self._auto_exposure = auto_exposure
         self._gain_boot = gain_boot
         self._threshold = threshold
+        self._min_width = min_width
         self._record_path = record_path
 
         self._lock = threading.Lock()
         self._latest_readings: list[MeasurementReading] = []
         self._um_px: float = 1.0
         self._window_depth: int = 0
+        self._trial: int | None = None
         self._stop_event = threading.Event()
         self._reset_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -383,6 +391,15 @@ class MeasurementSession:
         """Return the latest smoothed readings (may be empty before first detection)."""
         with self._lock:
             return list(self._latest_readings)
+
+    def set_trial(self, trial: int | None) -> None:
+        """
+        Set the trial number overlaid on the preview and any recorded video.
+        Pass ``None`` to clear it. See ``dino_helpers.wait_for_frames``, which
+        calls this on the caller's behalf.
+        """
+        with self._lock:
+            self._trial = trial
 
     def window_depth(self) -> int:
         """
@@ -432,7 +449,7 @@ class MeasurementSession:
         cv2.resizeWindow(CONTROLS_WINDOW, 640, 130)
 
         cv2.createTrackbar("Threshold", CONTROLS_WINDOW, self._threshold, 255, _nothing)
-        cv2.createTrackbar("Min Width", CONTROLS_WINDOW, 15,  200, _nothing)
+        cv2.createTrackbar("Min Width", CONTROLS_WINDOW, self._min_width, 200, _nothing)
         cv2.createTrackbar("Magnify x", CONTROLS_WINDOW,
                            self._magnification - MAG_MIN, MAG_MAX - MAG_MIN, _nothing)
 
@@ -535,6 +552,14 @@ class MeasurementSession:
                                 cv2.FONT_HERSHEY_COMPLEX, 0.8, (0, 0, 0), 4, cv2.LINE_AA)
                     cv2.putText(display, "FROZEN", (15, display_h - 50),
                                 cv2.FONT_HERSHEY_COMPLEX, 0.8, (0, 165, 255), 2, cv2.LINE_AA)
+
+                trial = self._trial
+                if trial is not None:
+                    text = f"Trial {trial}"
+                    cv2.putText(display, text, (15, 30),
+                                cv2.FONT_HERSHEY_COMPLEX, 0.65, (0, 0, 0), 3, cv2.LINE_AA)
+                    cv2.putText(display, text, (15, 30),
+                                cv2.FONT_HERSHEY_COMPLEX, 0.65, (255, 255, 255), 1, cv2.LINE_AA)
 
                 draw_scale_bar(display, um_px)
                 cv2.imshow(PREVIEW_WINDOW, display)

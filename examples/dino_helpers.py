@@ -151,15 +151,17 @@ def clamp(value, lo, hi):
 # File naming
 # ---------------------------------------------------------------------------
 
-def get_unique_filename(filename: str) -> str:
+def get_unique_filename(filename: str, subdir: str = '') -> str:
     """
     Return a filename (without extension) not already used by a
-    ``raw_data/{filename}.csv``, by appending an incrementing suffix to the
-    original base name: ``name``, ``name_0``, ``name_1``, ``name_2``, ...
+    ``raw_data/{subdir}/{filename}.csv``, by appending an incrementing
+    suffix to the original base name: ``name``, ``name_0``, ``name_1``, ...
     """
+    directory = os.path.join('raw_data', subdir) if subdir else 'raw_data'
+    os.makedirs(directory, exist_ok=True)
     base = filename
     index = 0
-    while os.path.exists(f'raw_data/{filename}.csv'):
+    while os.path.exists(f'{directory}/{filename}.csv'):
         filename = f'{base}_{index}'
         index += 1
     return filename
@@ -195,7 +197,10 @@ def wait_for_move_complete(ser, settle: float = 0.1):
     return value
 
 
-def wait_for_frames(session, count: int = 8, poll_interval: float = 0.1, timeout: float = 5.0):
+def wait_for_frames(
+    session, count: int = 8, poll_interval: float = 0.1, timeout: float = 5.0,
+    trial: int | None = None,
+):
     """
     Block until ``session.window_depth()`` reaches ``count`` frames (or
     ``timeout``), then return ``session.measure()``.
@@ -205,7 +210,12 @@ def wait_for_frames(session, count: int = 8, poll_interval: float = 0.1, timeout
     for the optical reading to median-average over, rather than trusting a
     single noisy frame. Call ``session.reset()`` first so those frames don't
     include anything from before the move.
+
+    Pass ``trial`` to overlay the trial number on the live preview and any
+    recorded video for the frames captured during this call.
     """
+    if trial is not None:
+        session.set_trial(trial)
     start = time.time()
     while session.window_depth() < count and time.time() - start < timeout:
         time.sleep(poll_interval)
